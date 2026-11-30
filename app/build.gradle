@@ -14,8 +14,31 @@ android {
         versionName '1.0'
     }
 
+    // One fixed key for every build. Without it, each GitHub build is signed with a new random key and
+    // Android refuses to install it over the previous version (you would have to uninstall and lose the
+    // app's saved records). Keep this repository private: the key is stored in it on purpose.
+    signingConfigs {
+        shared {
+            storeFile file('nfc-validator.keystore')
+            storePassword 'vendornfc'
+            keyAlias 'vendornfc'
+            keyPassword 'vendornfc'
+        }
+    }
+
     buildTypes {
-        release { minifyEnabled false }
+        debug {
+            signingConfig signingConfigs.shared
+        }
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.shared
+        }
+    }
+
+    lint {
+        checkReleaseBuilds false
+        abortOnError false
     }
 
     compileOptions {

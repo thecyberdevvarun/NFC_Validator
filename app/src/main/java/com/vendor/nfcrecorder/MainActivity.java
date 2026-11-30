@@ -43,14 +43,13 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.TreeMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Vendor NFC Recorder.
+ * NFC Validator App.
  * Scan the Inner card, then the Outer card. The pair is saved to ONE Excel file (.xlsx) that has one sheet per date.
  * Columns: Sr. No. | DateTime | Inner NFC Value | Inner NFC MAC | Outer NFC Value | Outer NFC MAC | Status
  *
@@ -65,7 +64,6 @@ public class MainActivity extends Activity {
     private static final String DEFAULT_FILE_NAME = "NFC_Records.xlsx";
     private static final String XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
     private static final int REQ_PICK_FILE = 1001;
-    private static final long DEBOUNCE_MS = 1500; // a held card can be reported twice; ignore the same card briefly
 
     // The NFC value is the 20-digit serial stored in the card's NDEF data. Change this if your cards differ.
     private static final Pattern SERIAL = Pattern.compile("\\d{20}");
@@ -74,14 +72,11 @@ public class MainActivity extends Activity {
     private static final int INFO = 0, SAVING = 1, OK = 2, ERROR = 3;
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
-    private final List<String[]> records = new ArrayList<>(); // {dateTime, innerVal, innerMac, outerVal, outerMac, status}
+    private final ScanSession session = new ScanSession(); // scan rules + records (plain Java, unit-tested)
     private NfcAdapter nfcAdapter;
     private Uri excelUri;
 
-    private String innerValue = "", innerUid = "", outerValue = "", outerUid = "";
     private boolean busy = false; // true while saving or while the NOT MATCHED popup is open
-    private String lastUid = "";
-    private long lastTime = 0;
 
     private TextView fileText, nfcText, innerValueText, innerUidText, outerValueText, outerUidText, statusText, countText;
 
@@ -178,77 +173,39 @@ public class MainActivity extends Activity {
             setStatus(ERROR, "Choose the Excel file first (tap \"Change file\").");
             return;
         }
-        long now = SystemClock.elapsedRealtime();
-        boolean repeat = uid.equals(lastUid) && now - lastTime < DEBOUNCE_MS;
-        lastUid = uid;
-        lastTime = now;
-        if (repeat) return;
-
-        if (serial == null) {
-            setStatus(ERROR, "Could not read a 20-digit serial from this card. Hold it against the reader and try again.");
-            return;
-        }
-        if (innerValue.isEmpty()) {
-            String[] dup = findDuplicate(serial, uid);
-            if (dup != null) {
-                showDuplicate(dup, "Inner");
+        ScanSession.Outcome o = session.onTag(uid, serial, SystemClock.elapsedRealtime(),
+                LocalDateTime.now().format(STAMP));
+        switch (o.kind) {
+            case IGNORED:
                 return;
-            }
-            innerValue = serial;
-            innerUid = uid;
-            refresh();
-            setStatus(INFO, "Inner NFC captured. Tap the Outer NFC card.");
-            return;
+            case PROMPT:
+                refresh();
+                setStatus(INFO, o.message);
+                return;
+            case REJECTED:
+                setStatus(ERROR, o.message);
+                return;
+            case DUPLICATE:
+                refresh();
+                showDuplicate(o.duplicate, o.which);
+                return;
+            case SAVE:
+                refresh();
+                saveRecord(o.record);
+                return;
         }
-        if (uid.equals(innerUid)) {
-            setStatus(ERROR, "This is the Inner card again. Tap the Outer NFC card.");
-            return;
-        }
-        outerValue = serial;
-        outerUid = uid;
-        refresh();
-        String[] dup = findDuplicate(serial, uid);
-        if (dup != null) {
-            showDuplicate(dup, "Outer");
-            return;
-        }
-        saveRecord(innerValue.equals(outerValue) ? "MATCHED" : "NOT MATCHED");
     }
 
     private void resetScan() {
-        innerValue = innerUid = outerValue = outerUid = "";
+        session.reset();
         refresh();
     }
 
-    // ---------- duplicate check ----------
-    // A card is a duplicate if its 20-digit value or its card ID (MAC/UID) is already in a MATCHED record.
-    // NOT MATCHED records are ignored, so a defective cabinet can be rescanned after a card is replaced.
-    private String[] findDuplicate(String value, String uid) {
-        for (String[] r : records) {
-            if (!r[5].equals("MATCHED")) continue;
-            if (r[1].equals(value) || r[3].equals(value)
-                    || (!uid.isEmpty() && (r[2].equals(uid) || r[4].equals(uid)))) {
-                return r;
-            }
-        }
-        return null;
-    }
-
-    // Row number of a record inside its date sheet (same numbering as the Sr. No. column).
-    private int serialNo(String[] target) {
-        String day = target[0].substring(0, 10);
-        int n = 0;
-        for (String[] r : records) {
-            if (r[0].startsWith(day)) n++;
-            if (r == target) break;
-        }
-        return n;
-    }
-
+    // ---------- duplicate popup (the rule itself lives in ScanSession.findDuplicate) ----------
     private void showDuplicate(String[] first, String which) {
         String message = "This " + which + " NFC card was already recorded. Nothing was saved."
                 + "\n\nFirst recorded: " + first[0]
-                + "\nExcel sheet: " + first[0].substring(0, 10) + ", Sr. No. " + serialNo(first)
+                + "\nExcel sheet: " + first[0].substring(0, 10) + ", Sr. No. " + session.serialNo(first)
                 + "\nInner: " + first[1] + "\nOuter: " + first[3];
         setStatus(ERROR, "DUPLICATE - this " + which + " NFC card was already recorded. Not saved.");
         showBlockingDialog("DUPLICATE CARD", message);
@@ -270,10 +227,9 @@ public class MainActivity extends Activity {
     }
 
     // ---------- saving ----------
-    private void saveRecord(final String status) {
-        final String[] record = {LocalDateTime.now().format(STAMP), innerValue, innerUid, outerValue, outerUid, status};
-        records.add(record);
-        final List<String[]> snapshot = new ArrayList<>(records);
+    private void saveRecord(final String[] record) {
+        final String status = record[5];
+        final List<String[]> snapshot = new ArrayList<>(session.records());
         final Uri uri = excelUri;
         busy = true;
         setStatus(SAVING, "Saving to Excel...");
@@ -321,28 +277,21 @@ public class MainActivity extends Activity {
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
-                String[] parts = line.split("\t", -1);
-                if (parts.length == 6) records.add(parts);
+                String[] parts = ScanSession.parseLine(line);
+                if (parts != null) session.records().add(parts);
             }
         } catch (IOException ignored) { }
     }
 
     private void appendToLog(String[] record) throws IOException {
         try (FileOutputStream out = new FileOutputStream(new File(getFilesDir(), LOG_FILE), true)) {
-            out.write((String.join("\t", record) + "\n").getBytes(StandardCharsets.UTF_8));
+            out.write((ScanSession.formatLine(record) + "\n").getBytes(StandardCharsets.UTF_8));
         }
     }
 
     // Rebuilds the whole workbook: one sheet per date (yyyy-MM-dd), oldest first, newest tab selected.
     private void writeExcel(Uri uri, List<String[]> all) throws IOException {
-        Map<String, List<String[]>> sheets = new TreeMap<>();
-        for (String[] r : all) {
-            String day = r[0].substring(0, 10);
-            List<String[]> list = sheets.get(day);
-            if (list == null) { list = new ArrayList<>(); sheets.put(day, list); }
-            list.add(r);
-        }
-        if (sheets.isEmpty()) sheets.put(LocalDate.now().toString(), new ArrayList<String[]>());
+        Map<String, List<String[]>> sheets = ScanSession.groupByDate(all, LocalDate.now().toString());
         byte[] data = XlsxWriter.build(sheets);
         try (OutputStream out = getContentResolver().openOutputStream(uri, "wt")) {
             if (out == null) throw new IOException("cannot open the file");
@@ -389,7 +338,7 @@ public class MainActivity extends Activity {
         prefs().edit().putString(KEY_URI, uri.toString()).apply();
         refresh();
         setStatus(INFO, "Excel file ready. Tap the Inner NFC card.");
-        final List<String[]> snapshot = new ArrayList<>(records);
+        final List<String[]> snapshot = new ArrayList<>(session.records());
         executor.execute(() -> {
             String message;
             try { writeExcel(uri, snapshot); message = "Excel file created."; }
@@ -456,7 +405,7 @@ public class MainActivity extends Activity {
         root.setPadding(dp(16), dp(20), dp(16), dp(20));
         scroll.addView(root);
 
-        root.addView(text("Vendor NFC Recorder", 22, Color.parseColor("#0F172A"), true));
+        root.addView(text("NFC Validator App", 22, Color.parseColor("#0F172A"), true));
         root.addView(text("Scan the Inner card, then the Outer card.", 14, Color.parseColor("#64748B"), false));
 
         nfcText = text("", 14, Color.parseColor("#1E40AF"), true);
@@ -513,14 +462,12 @@ public class MainActivity extends Activity {
 
     private void refresh() {
         fileText.setText(excelUri == null ? "Not chosen yet" : fileName(excelUri));
-        innerValueText.setText(innerValue.isEmpty() ? "Waiting for card..." : innerValue);
-        innerUidText.setText(innerUid.isEmpty() ? "" : "MAC / UID: " + innerUid);
-        outerValueText.setText(outerValue.isEmpty() ? "Waiting for card..." : outerValue);
-        outerUidText.setText(outerUid.isEmpty() ? "" : "MAC / UID: " + outerUid);
-        String today = LocalDate.now().toString();
-        int count = 0;
-        for (String[] r : records) if (r[0].startsWith(today)) count++;
-        countText.setText("Records saved today: " + count + "   |   Total: " + records.size());
+        innerValueText.setText(session.innerValue().isEmpty() ? "Waiting for card..." : session.innerValue());
+        innerUidText.setText(session.innerUid().isEmpty() ? "" : "MAC / UID: " + session.innerUid());
+        outerValueText.setText(session.outerValue().isEmpty() ? "Waiting for card..." : session.outerValue());
+        outerUidText.setText(session.outerUid().isEmpty() ? "" : "MAC / UID: " + session.outerUid());
+        countText.setText("Records saved today: " + session.countOnDay(LocalDate.now().toString())
+                + "   |   Total: " + session.records().size());
     }
 
     private void setStatus(int type, String message) {

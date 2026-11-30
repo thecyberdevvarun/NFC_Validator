@@ -124,6 +124,7 @@ final class XlsxWriter {
     private static String sheet(List<String[]> rows, boolean selected) {
         StringBuilder sb = new StringBuilder(XML);
         sb.append("<worksheet xmlns=\"").append(NS).append("\">");
+        sb.append("<dimension ref=\"A1:G").append(rows.size() + 1).append("\"/>");
         sb.append("<sheetViews><sheetView workbookViewId=\"0\"").append(selected ? " tabSelected=\"1\"" : "").append(">")
                 .append("<pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\"/>")
                 .append("</sheetView></sheetViews>");
